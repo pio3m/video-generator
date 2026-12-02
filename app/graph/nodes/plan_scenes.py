@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 from app.config import settings
+from app.services.job_state import recalc_cost
 
 
 SYSTEM_PROMPT = """You are a video production planner. Given a set of images and a description,
@@ -16,9 +17,32 @@ Rules:
 - chain_from_prev=true means this scene continues from the last frame of the previous clip
   (used for smooth motion continuity from the same image). The first scene is always false.
 - sub_prompt describes the motion/action for this clip segment.
-
+{end_frame_rules}
 Return ONLY a JSON array (no markdown, no explanation):
-[{"image_index": 0, "sub_prompt": "...", "duration_s": 5, "chain_from_prev": false}, ...]"""
+[{example}, ...]"""
+
+# Added only for a model that takes an end frame (settings.supports_end_frame).
+# Offering the field to wan would only produce plans the API then refuses with 400.
+END_FRAME_RULES = """- end_image_index (optional, integer or null) is an uploaded image the clip must END on.
+  Use it whenever the description says a scene should reach the look of another image
+  (e.g. "she ends up wearing the kimono from image 2"): a sub_prompt cannot carry the
+  appearance of a picture the video model never sees, an end frame can.
+  Otherwise use null. Never set it to the scene's own image_index.
+- For a smooth hand-over to the next scene, set end_image_index of scene N to X and give
+  scene N+1 chain_from_prev=true and image_index X.
+"""
+
+
+def build_system_prompt(end_frames: bool) -> str:
+    if end_frames:
+        example = ('{"image_index": 0, "sub_prompt": "...", "duration_s": 5, '
+                   '"chain_from_prev": false, "end_image_index": null}')
+        rules = END_FRAME_RULES
+    else:
+        example = '{"image_index": 0, "sub_prompt": "...", "duration_s": 5, "chain_from_prev": false}'
+        rules = ""
+    # replace(), not format(): the prompt is full of literal JSON braces.
+    return SYSTEM_PROMPT.replace("{end_frame_rules}", rules).replace("{example}", example)
 
 
 def _mock_plan(n_images: int, target_s: int, prompt: str) -> list[dict]:
@@ -62,7 +86,69 @@ def _parse_llm_response(raw: str) -> list[dict]:
     return json.loads(raw)
 
 
-async def _plan_with_openai(n_images: int, target: int, prompt: str) -> list[dict]:
+def _sanitize_end_index(value, image_index: int, n_images: int, end_frames: bool) -> int | None:
+    """An LLM's end_image_index, or None when it cannot be honoured.
+
+    Dropped rather than clamped, unlike image_index: clamping an out-of-range
+    end frame would point the clip at an image the user never meant, while
+    "no end frame" is just the pre-0.9.0 behaviour.
+    """
+    if not end_frames or value is None or isinstance(value, bool):
+        return None
+    try:
+        idx = int(value)
+    except (TypeError, ValueError):
+        return None
+    if idx < 0 or idx >= n_images or idx == image_index:
+        return None
+    return idx
+
+
+def _sanitize_plan(scenes: list[dict], n_images: int, end_frames: bool = False) -> list[dict]:
+    """Force an LLM-authored plan into the shape the rest of the app prices.
+
+    The user's own prompt reaches the planner verbatim, so the plan is not
+    trusted input: "make every scene -100 seconds long" is a request the model
+    may well honour, and from 0.7.0 that number is what gets charged. Everything
+    here is clamped rather than rejected — a slightly off plan is still a usable
+    plan, and the user edits it before pressing Generuj anyway.
+    """
+    if not isinstance(scenes, list) or not scenes:
+        raise ValueError("Planner zwrocil pusta liste scen")
+
+    allowed = settings.allowed_durations
+    out = []
+    for s in scenes[: settings.max_scenes_per_job]:
+        if not isinstance(s, dict):
+            continue
+        try:
+            image_index = int(s["image_index"])
+            duration_s = int(s["duration_s"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        image_index = min(max(image_index, 0), n_images - 1)
+        out.append({
+            "image_index": image_index,
+            "sub_prompt": str(s.get("sub_prompt") or "")[:2000],
+            # Nearest allowed length, so an out-of-grid answer costs what the
+            # provider will actually be asked to render.
+            "duration_s": min(allowed, key=lambda d: abs(d - duration_s)),
+            "chain_from_prev": bool(s.get("chain_from_prev", False)),
+            "end_image_index": _sanitize_end_index(
+                s.get("end_image_index"), image_index, n_images, end_frames
+            ),
+        })
+
+    if not out:
+        raise ValueError("Zaden wiersz planu nie dal sie odczytac")
+    # A chained first scene has no previous clip to chain from.
+    out[0]["chain_from_prev"] = False
+    return out
+
+
+async def _plan_with_openai(
+    n_images: int, target: int, prompt: str, end_frames: bool
+) -> list[dict]:
     """Plan scenes using OpenAI API."""
     from openai import OpenAI
 
@@ -78,16 +164,18 @@ async def _plan_with_openai(n_images: int, target: int, prompt: str) -> list[dic
         model="gpt-4o-mini",
         max_tokens=4096,
         messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": build_system_prompt(end_frames)},
             {"role": "user", "content": user_msg},
         ],
     )
 
     raw = response.choices[0].message.content
-    return _parse_llm_response(raw)
+    return _sanitize_plan(_parse_llm_response(raw), n_images, end_frames)
 
 
-async def _plan_with_anthropic(n_images: int, target: int, prompt: str) -> list[dict]:
+async def _plan_with_anthropic(
+    n_images: int, target: int, prompt: str, end_frames: bool
+) -> list[dict]:
     """Plan scenes using Anthropic API."""
     import anthropic
 
@@ -102,12 +190,12 @@ async def _plan_with_anthropic(n_images: int, target: int, prompt: str) -> list[
     response = client.messages.create(
         model="claude-sonnet-4-20250514",
         max_tokens=4096,
-        system=SYSTEM_PROMPT,
+        system=build_system_prompt(end_frames),
         messages=[{"role": "user", "content": user_msg}],
     )
 
     raw = response.content[0].text
-    return _parse_llm_response(raw)
+    return _sanitize_plan(_parse_llm_response(raw), n_images, end_frames)
 
 
 async def plan_scenes(state: dict) -> dict:
@@ -117,6 +205,7 @@ async def plan_scenes(state: dict) -> dict:
     target = state["target_duration_s"]
     model_name = state["model"]
     n_images = len(image_paths)
+    end_frames = settings.supports_end_frame(model_name)
 
     scenes = None
 
@@ -124,23 +213,22 @@ async def plan_scenes(state: dict) -> dict:
         # Try OpenAI first, then Anthropic, then mock
         if settings.openai_api_key:
             try:
-                scenes = await _plan_with_openai(n_images, target, prompt)
+                scenes = await _plan_with_openai(n_images, target, prompt, end_frames)
             except Exception as e:
                 print(f"OpenAI planning failed ({e}), trying next provider...")
 
         if scenes is None and settings.anthropic_api_key:
             try:
-                scenes = await _plan_with_anthropic(n_images, target, prompt)
+                scenes = await _plan_with_anthropic(n_images, target, prompt, end_frames)
             except Exception as e:
                 print(f"Anthropic planning failed ({e}), falling back to mock planner")
 
     if scenes is None:
         scenes = _mock_plan(n_images, target, prompt)
 
-    # Calculate cost
-    total_seconds = sum(s["duration_s"] for s in scenes)
-    cost_per_sec = settings.model_costs.get(model_name, 0.05)
-    est_cost = round(total_seconds * cost_per_sec, 2)
+    # The formula lives in job_state, not here: the plan editor recalculates the
+    # same number on every scene edit, and from 0.7.0 it is what gets charged.
+    est_cost = recalc_cost(model_name, scenes)
 
     scene_dicts = []
     chain_flags = []
@@ -150,6 +238,8 @@ async def plan_scenes(state: dict) -> dict:
             "sub_prompt": s["sub_prompt"],
             "duration_s": s["duration_s"],
             "chain_from_prev": s.get("chain_from_prev", False),
+            # _mock_plan never sets one; save_scenes stores None as NULL.
+            "end_image_index": s.get("end_image_index"),
         })
         chain_flags.append(s.get("chain_from_prev", False))
 

@@ -8,11 +8,62 @@
 </head>
 <body>
   <div class="container">
+    <div class="topbar hidden" id="user-bar">
+      <span class="topbar-email" id="user-email"></span>
+      <span class="topbar-nav">
+        <button class="btn-link balance-chip" id="btn-credits" title="Doladuj kredyty">
+          <span id="balance-amount">-</span> kr
+        </button>
+        <button class="btn-link" id="btn-new-video">Nowy film</button>
+        <button class="btn-link" id="btn-my-videos">Moje filmy</button>
+        <button class="btn-link hidden" id="btn-admin">Admin</button>
+        <button class="btn-link" id="btn-logout">Wyloguj</button>
+      </span>
+    </div>
+
     <h1>Video Generator</h1>
     <p class="subtitle">Generuj film ze zdjec i opisu</p>
 
+    <!-- SCREEN 0: Login -->
+    <div id="screen-login" class="hidden">
+      <div class="login-box">
+        <h2>Zaloguj sie</h2>
+        <p class="subtitle">Podaj email - wyslemy Ci link do logowania. Bez hasla.</p>
+        <div class="form-group">
+          <label>Email</label>
+          <input type="email" id="login-email" placeholder="twoj@email.pl" autocomplete="email">
+        </div>
+        <div class="actions">
+          <button class="btn-primary" id="btn-login">Wyslij link do logowania</button>
+        </div>
+        <div id="login-info" class="info-msg hidden"></div>
+        <a id="login-devlink" class="dev-link hidden" href="#">Link deweloperski (MAIL_PROVIDER=console)</a>
+        <div id="login-error" class="error-msg hidden"></div>
+      </div>
+    </div>
+
     <!-- SCREEN 1: Upload form -->
-    <div id="screen-form">
+    <div id="screen-form" class="hidden">
+      <div class="form-group">
+        <label>Tryb</label>
+        <div class="mode-switch">
+          <label><input type="radio" name="plan-mode" value="manual" checked> Sceny recznie</label>
+          <label><input type="radio" name="plan-mode" value="auto"> Planer AI</label>
+        </div>
+      </div>
+
+      <!-- First, because it decides what the scenes below may use (end frames,
+           smooth transitions) and what they cost. Prices and capabilities are
+           appended from GET /models by decorateModelOptions() in app.js. -->
+      <div class="form-group">
+        <label>Model</label>
+        <select id="model">
+          <option value="wan">Wan</option>
+          <option value="kling-2.5-turbo" selected>Kling 2.5 Turbo</option>
+          <option value="veo-3.1-fast">Veo 3.1 Fast</option>
+        </select>
+      </div>
+
       <div class="form-group">
         <label>Zdjecia</label>
         <div class="dropzone" id="dropzone">
@@ -22,24 +73,20 @@
         <div class="previews" id="previews"></div>
       </div>
 
+      <div class="form-group" id="draft-group">
+        <label>Sceny</label>
+        <div id="draft-scenes"></div>
+        <div id="draft-warning" class="draft-warning hidden"></div>
+      </div>
+
       <div class="form-group">
-        <label>Opis filmu</label>
+        <label id="prompt-label">Opis filmu</label>
         <textarea id="prompt" placeholder="Opisz jaki film chcesz wygenerowac..."></textarea>
       </div>
 
-      <div class="row">
-        <div class="form-group">
-          <label>Model</label>
-          <select id="model">
-            <option value="wan">Wan (~$0.05/s)</option>
-            <option value="kling-2.5-turbo">Kling 2.5 Turbo (~$0.07/s)</option>
-            <option value="veo-3.1-fast">Veo 3.1 Fast (~$0.10/s)</option>
-          </select>
-        </div>
-        <div class="form-group">
-          <label>Dlugosc: <span id="duration-label">60s</span></label>
-          <input type="range" id="duration" min="10" max="180" step="5" value="60">
-        </div>
+      <div class="form-group" id="duration-group">
+        <label>Dlugosc: <span id="duration-label">60s</span></label>
+        <input type="range" id="duration" min="10" max="180" step="5" value="60">
       </div>
 
       <div class="actions">
@@ -54,12 +101,14 @@
       <div class="actions" style="margin-bottom: 12px;">
         <button class="btn-primary" id="btn-add-scene">+ Dodaj scene</button>
       </div>
-      <div class="cost-box">
-        Szacowany koszt: <span class="amount" id="cost-amount">$0.00</span>
+      <div class="cost-box" id="cost-box">
+        Ten film zuzyje <span class="amount" id="cost-amount">-</span> kredytow
+        <span id="cost-balance" class="cost-balance"></span>
         <span id="total-duration" style="margin-left: 16px; color: #aaa;"></span>
       </div>
       <div class="actions">
         <button class="btn-success" id="btn-generate">Generuj film</button>
+        <button class="btn-primary hidden" id="btn-topup">Doladuj kredyty</button>
         <button class="btn-danger" id="btn-back">Wstecz</button>
       </div>
     </div>
@@ -75,6 +124,8 @@
       </div>
       <p id="progress-detail" style="font-size: 0.85rem; color: #888; margin-top: 8px;"></p>
 
+      <div id="scene-progress"></div>
+
       <div id="error-box" class="error-msg hidden"></div>
 
       <div id="video-result" class="video-player hidden">
@@ -82,6 +133,59 @@
         <div class="actions" style="margin-top:8px;">
           <a id="download-link" class="btn-primary" style="text-decoration:none; text-align:center;" download>Pobierz MP4</a>
         </div>
+      </div>
+    </div>
+
+    <!-- SCREEN 4: My videos -->
+    <div id="screen-jobs" class="hidden">
+      <h2>Moje filmy</h2>
+      <div id="jobs-list"></div>
+      <div id="jobs-empty" class="empty-state hidden">Nie masz jeszcze zadnych filmow.</div>
+      <div class="actions">
+        <button class="btn-primary" id="btn-jobs-new">Nowy film</button>
+      </div>
+    </div>
+
+    <!-- SCREEN 5: Kredyty (Faza 3) -->
+    <div id="screen-credits" class="hidden">
+      <h2>Kredyty</h2>
+      <div class="cost-box">
+        Saldo: <span class="amount" id="credits-balance">-</span> kredytow
+        <span class="cost-balance" id="credits-balance-usd"></span>
+      </div>
+
+      <div id="packages-off" class="empty-state hidden">
+        Platnosci sa wylaczone na tej instancji. Poproś administratora o kredyty.
+      </div>
+      <div id="packages-list" class="packages"></div>
+
+      <h3 style="margin-top: 28px;">Historia</h3>
+      <div class="table-wrap"><table class="admin-table" id="credits-history"></table></div>
+      <div id="credits-history-empty" class="empty-state hidden">Brak operacji.</div>
+
+      <div class="actions">
+        <button class="btn-primary" id="btn-credits-back">Wstecz</button>
+      </div>
+    </div>
+
+    <!-- SCREEN 6: Admin panel (Faza 2.3) -->
+    <div id="screen-admin" class="hidden">
+      <h2>Panel admina</h2>
+
+      <div class="admin-section">
+        <div class="admin-head">
+          <h3>Joby</h3>
+          <select id="admin-status-filter">
+            <option value="">Wszystkie statusy</option>
+          </select>
+        </div>
+        <div class="table-wrap"><table class="admin-table" id="admin-jobs"></table></div>
+        <div id="admin-jobs-empty" class="empty-state hidden">Brak jobow.</div>
+      </div>
+
+      <div class="admin-section">
+        <h3>Uzytkownicy</h3>
+        <div class="table-wrap"><table class="admin-table" id="admin-users"></table></div>
       </div>
     </div>
   </div>
